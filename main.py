@@ -1,415 +1,350 @@
 #!/usr/bin/env python3
-import gi
-import uinput
-import time
-import ctypes
+"""cokb: a pop-up on-screen keyboard for KDE Plasma (Wayland).
+
+    cokb                start the daemon if needed, then toggle the keyboard at the pointer
+    cokb --daemon       start hidden (what autostart runs)
+    cokb --toggle       toggle at the pointer (same path as the hotkey)
+    cokb --hide | --quit
+    cokb --daemon --debug   also export SimulateTap(key) for scripted end-to-end tests
+    cokb --bench-cold   measure exec → first presented frame of a fresh process, then exit
+    cokb --bench-warm [N]  measure hotkey → presented frame over N summons (daemon running)
+
+The daemon stays resident with its surface hidden, the way limbal does. A summon only
+maps an already-built surface, so it never pays interpreter, GTK or uinput start-up costs.
+"""
+
+import json
+import os
 import sys
+import time
 
-# Force early linking of the layer-shell shared object
-try:
-    ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
-except OSError:
-    print("CRITICAL: libgtk4-layer-shell.so not found in system path.", file=sys.stderr)
-    sys.exit(1)
+T_MAIN = time.monotonic_ns()  # earliest point this file controls (after interpreter start-up)
 
-gi.require_version('Gtk', '4.0')
-gi.require_version('Gtk4LayerShell', '1.0')
-from gi.repository import Gtk, Gdk, GLib, Gtk4LayerShell
+SERVICE = "io.github.will_davis.cokb"
+OBJECT = "/Cokb"
+ACTION = "cokb-toggle"
+HERE = os.path.dirname(os.path.realpath(__file__))
 
-class WaylandOSK(Gtk.Application):
-    MAIN_TOP = [
-        ("Esc", uinput.KEY_ESC, 4, "mod"), ("EXIT", None, 4, "exit"),
-        ("F1", uinput.KEY_F1, 4, ""), ("F2", uinput.KEY_F2, 4, ""), ("F3", uinput.KEY_F3, 4, ""), ("F4", uinput.KEY_F4, 4, ""),
-        ("Blank", None, 2, ""),
-        ("F5", uinput.KEY_F5, 4, ""), ("F6", uinput.KEY_F6, 4, ""), ("F7", uinput.KEY_F7, 4, ""), ("F8", uinput.KEY_F8, 4, ""),
-        ("Blank", None, 2, ""),
-        ("F9", uinput.KEY_F9, 4, ""), ("F10", uinput.KEY_F10, 4, ""), ("F11", uinput.KEY_F11, 4, ""), ("F12", uinput.KEY_F12, 4, "")
-    ]
+IFACE_XML = f"""
+<node>
+  <interface name="{SERVICE}">
+    <method name="Trigger"><arg type="s" name="json" direction="in"/></method>
+    <method name="FocusChanged"><arg type="s" name="json" direction="in"/></method>
+    <method name="Hide"/>
+    <method name="SimulateTap"><arg type="s" name="key" direction="in"/></method>
+    <method name="Quit"/>
+    <method name="Stats"><arg type="s" name="json" direction="out"/></method>
+  </interface>
+</node>
+"""
 
-    EDIT_TOP = [
-        ("↖", "tl", 0, 0, 4, "ctrl-half"), ("↑", "tc", 4, 0, 4, "ctrl-half"), ("↗", "tr", 8, 0, 4, "ctrl-half"),
-        ("↙", "bl", 0, 1, 4, "ctrl-half"), ("↓", "bc", 4, 1, 4, "ctrl-half"), ("↘", "br", 8, 1, 4, "ctrl-half")
-    ]
 
-    MAIN_BOT = [
-        [
-            ("`", uinput.KEY_GRAVE, 4, ""), ("1", uinput.KEY_1, 4, ""), ("2", uinput.KEY_2, 4, ""), ("3", uinput.KEY_3, 4, ""),
-            ("4", uinput.KEY_4, 4, ""), ("5", uinput.KEY_5, 4, ""), ("6", uinput.KEY_6, 4, ""), ("7", uinput.KEY_7, 4, ""),
-            ("8", uinput.KEY_8, 4, ""), ("9", uinput.KEY_9, 4, ""), ("0", uinput.KEY_0, 4, ""), ("-", uinput.KEY_MINUS, 4, ""),
-            ("=", uinput.KEY_EQUAL, 4, ""), ("Backspace", uinput.KEY_BACKSPACE, 8, "mod")
-        ],
-        [
-            ("Tab", uinput.KEY_TAB, 6, "mod"), ("q", uinput.KEY_Q, 4, ""), ("w", uinput.KEY_W, 4, ""), ("e", uinput.KEY_E, 4, ""),
-            ("r", uinput.KEY_R, 4, ""), ("t", uinput.KEY_T, 4, ""), ("y", uinput.KEY_Y, 4, ""), ("u", uinput.KEY_U, 4, ""),
-            ("i", uinput.KEY_I, 4, ""), ("o", uinput.KEY_O, 4, ""), ("p", uinput.KEY_P, 4, ""), ("[", uinput.KEY_LEFTBRACE, 4, ""),
-            ("]", uinput.KEY_RIGHTBRACE, 4, ""), ("\\", uinput.KEY_BACKSLASH, 6, "")
-        ],
-        [
-            ("Caps Lock", uinput.KEY_CAPSLOCK, 7, "mod"), ("a", uinput.KEY_A, 4, ""), ("s", uinput.KEY_S, 4, ""), ("d", uinput.KEY_D, 4, ""),
-            ("f", uinput.KEY_F, 4, ""), ("g", uinput.KEY_G, 4, ""), ("h", uinput.KEY_H, 4, ""), ("j", uinput.KEY_J, 4, ""),
-            ("k", uinput.KEY_K, 4, ""), ("l", uinput.KEY_L, 4, ""), (";", uinput.KEY_SEMICOLON, 4, ""), ("'", uinput.KEY_APOSTROPHE, 4, ""),
-            ("Enter", uinput.KEY_ENTER, 9, "mod")
-        ],
-        [
-            ("Shift", uinput.KEY_LEFTSHIFT, 9, "mod"), ("z", uinput.KEY_Z, 4, ""), ("x", uinput.KEY_X, 4, ""), ("c", uinput.KEY_C, 4, ""),
-            ("v", uinput.KEY_V, 4, ""), ("b", uinput.KEY_B, 4, ""), ("n", uinput.KEY_N, 4, ""), ("m", uinput.KEY_M, 4, ""),
-            (",", uinput.KEY_COMMA, 4, ""), (".", uinput.KEY_DOT, 4, ""), ("/", uinput.KEY_SLASH, 4, ""), ("Shift", uinput.KEY_RIGHTSHIFT, 11, "mod")
-        ],
-        [
-            ("Ctrl", uinput.KEY_LEFTCTRL, 5, "mod"), ("Super", uinput.KEY_LEFTMETA, 5, "mod"), ("Alt", uinput.KEY_LEFTALT, 5, "mod"),
-            ("Space", uinput.KEY_SPACE, 25, ""), ("Alt", uinput.KEY_RIGHTALT, 5, "mod"), ("Super", uinput.KEY_RIGHTMETA, 5, "mod"),
-            ("Play/Pause", uinput.KEY_PLAYPAUSE, 5, "mod"), ("Ctrl", uinput.KEY_RIGHTCTRL, 5, "mod")
-        ]
-    ]
+# -- client side: no GTK, no Wayland, just a D-Bus call ---------------------------------
+def _bus():
+    from gi.repository import Gio
+    return Gio.bus_get_sync(Gio.BusType.SESSION)
 
-    EDIT_BOT = [
-        [ ("Ins", uinput.KEY_INSERT, 4, "mod"), ("Home", uinput.KEY_HOME, 4, "mod"), ("PgUp", uinput.KEY_PAGEUP, 4, "mod") ],
-        [ ("Del", uinput.KEY_DELETE, 4, "mod"), ("End", uinput.KEY_END, 4, "mod"), ("PgDn", uinput.KEY_PAGEDOWN, 4, "mod") ],
-        [ ("VOL-", uinput.KEY_VOLUMEDOWN, 4, "ctrl"), ("MUTE", uinput.KEY_MUTE, 4, "ctrl"), ("VOL+", uinput.KEY_VOLUMEUP, 4, "ctrl") ],
-        [ ("Z-", None, 4, "ctrl"), ("↑", uinput.KEY_UP, 4, "mod"), ("Z+", None, 4, "ctrl") ],
-        [ ("←", uinput.KEY_LEFT, 4, "mod"), ("↓", uinput.KEY_DOWN, 4, "mod"), ("→", uinput.KEY_RIGHT, 4, "mod") ]
-    ]
 
-    SHIFT_MAP = {
-        "`": "~", "1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^",
-        "7": "&", "8": "*", "9": "(", "0": ")", "-": "_", "=": "+",
-        "[": "{", "]": "}", "\\": "|", ";": ":", "'": '"', ",": "<", ".": ">", "/": "?"
-    }
+def _call(bus, dest, path, iface, method, args=None, reply=None, timeout=2000):
+    from gi.repository import Gio, GLib
+    return bus.call_sync(dest, path, iface, method, args,
+                         GLib.VariantType(reply) if reply else None,
+                         Gio.DBusCallFlags.NO_AUTO_START, timeout, None)
 
-    MODIFIER_KEYS = {
-        uinput.KEY_LEFTSHIFT, uinput.KEY_RIGHTSHIFT,
-        uinput.KEY_LEFTCTRL, uinput.KEY_RIGHTCTRL,
-        uinput.KEY_LEFTALT, uinput.KEY_RIGHTALT,
-        uinput.KEY_LEFTMETA, uinput.KEY_RIGHTMETA
-    }
 
-    def __init__(self):
-        super().__init__(application_id="com.custom.osk")
-        self.locked_modifiers = {}
+def _running(bus):
+    from gi.repository import GLib
+    owner = _call(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                  "NameHasOwner", GLib.Variant("(s)", (SERVICE,)), "(b)")
+    return owner.unpack()[0]
 
-        events = []
-        for l, k, s, c in self.MAIN_TOP:
-            if k is not None: events.append(k)
-        for row in self.MAIN_BOT:
-            for l, k, s, c in row:
-                if k is not None: events.append(k)
-        for row in self.EDIT_BOT:
-            for l, k, s, c in row:
-                if k is not None: events.append(k)
 
-        events = list(set(events))
-        self.device = uinput.Device(events)
-        time.sleep(0.1)
+def invoke_shortcut(bus):
+    """Fire the KWin shortcut, so the script reports the pointer position as a keypress would."""
+    from gi.repository import GLib
+    _call(bus, "org.kde.kglobalaccel", "/component/kwin", "org.kde.kglobalaccel.Component",
+          "invokeShortcut", GLib.Variant("(s)", (ACTION,)))
 
-    def do_activate(self):
-        window = Gtk.ApplicationWindow(application=self)
 
-        css_provider = Gtk.CssProvider()
-        css_provider.load_from_data(b"""
-        .keyboard-frame {
-            background-color: #1a1a1b;
-            padding: 2px;
-        }
-        .grip-bar {
-            background-color: #2a2a2b;
-            border-radius: 4px;
-            min-height: 10px;
-        }
-        .grip-bar:hover {
-            background-color: #3e3e40;
-        }
-        button {
-            transition: all 0.1s ease-in-out;
-            min-height: 0px;
-            min-width: 0px;
-            padding: 0px;
-            margin: 0px;
-            background-color: #2d2d2e;
-            color: #e2e2e2;
-            border-radius: 6px;
-            font-size: 11px;
-            font-weight: 600;
-        }
-        button:hover {
-            transform: scale(1.05);
-        }
-        button:active {
-            transform: scale(0.95);
-        }
-        button.mod {
-            background-color: #3e3e40;
-        }
-        button.ctrl, button.ctrl-half {
-            background-color: #1f2638;
-        }
-        button.exit {
-            background-color: #4c2e2e;
-        }
-        button.modifier-locked {
-            background-color: #3584e4;
-            color: white;
-        }
-        .scale-3 button { font-size: 13px; }
-        .scale-2 button { font-size: 9px; }
-        .scale-1 button { font-size: 6px; }
-        .scale-3 button.ctrl-half { font-size: 10px; }
-        .scale-2 button.ctrl-half { font-size: 7px; }
-        .scale-1 button.ctrl-half { font-size: 5px; }
-        """)
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+def client(cmd, argv):
+    bus = _bus()
+    if not _running(bus):
+        if cmd in ("--toggle", None):
+            # Become the daemon. exec gives a clean process, so the layer-shell preload in
+            # daemon() still runs before GTK is ever loaded.
+            os.execv(sys.executable, [sys.executable, os.path.realpath(__file__), "--daemon", "--show"])
+        print("cokb is not running", file=sys.stderr)
+        return 1
+    if cmd in ("--toggle", None):
+        invoke_shortcut(bus)
+    elif cmd == "--hide":
+        _call(bus, SERVICE, OBJECT, SERVICE, "Hide")
+    elif cmd == "--quit":
+        _call(bus, SERVICE, OBJECT, SERVICE, "Quit")
+    elif cmd == "--bench-warm":
+        return bench_warm(bus, int(argv[0]) if argv else 20)
+    return 0
 
-        Gtk4LayerShell.init_for_window(window)
-        Gtk4LayerShell.set_keyboard_mode(window, Gtk4LayerShell.KeyboardMode.NONE)
-        Gtk4LayerShell.set_layer(window, Gtk4LayerShell.Layer.TOP)
-        Gtk4LayerShell.set_anchor(window, Gtk4LayerShell.Edge.BOTTOM, True)
-        Gtk4LayerShell.set_anchor(window, Gtk4LayerShell.Edge.LEFT, True)
 
-        main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        main_vbox.add_css_class("keyboard-frame")
-        self.main_vbox = main_vbox
+def bench_warm(bus, n):
+    from statistics import median
+    _call(bus, SERVICE, OBJECT, SERVICE, "Hide")
+    time.sleep(0.3)
+    _call(bus, SERVICE, OBJECT, SERVICE, "Stats")  # discard earlier samples
+    for _ in range(n):
+        invoke_shortcut(bus)   # show
+        time.sleep(0.35)
+        invoke_shortcut(bus)   # hide
+        time.sleep(0.25)
+    samples = json.loads(_call(bus, SERVICE, OBJECT, SERVICE, "Stats", reply="(s)").unpack()[0])
+    if not samples:
+        print("no samples (is the KWin script loaded?)", file=sys.stderr)
+        return 1
+    print(f"{len(samples)} summons, hotkey → pixels on screen (ms):")
+    for k in ("kwin_to_dbus", "dbus_to_paint", "dbus_to_presented", "total"):
+        v = sorted(s[k] for s in samples if k in s)
+        if v:
+            p95 = v[min(len(v) - 1, round(0.95 * (len(v) - 1)))]
+            print(f"  {k:18} median {median(v):6.1f}   p95 {p95:6.1f}   max {v[-1]:6.1f}")
+    return 0
 
-        self.all_keys = []
-        self.all_grids = []
-        self.scale_level = 2
-        self.caps_locked = False
 
-        def attach_btn(grid, col, row, span, label, keycode, css_class, type_="full", pos_code=None):
-            if label == "Blank":
-                blank = Gtk.DrawingArea()
-                grid.attach(blank, col, row, span, 1)
-                self.all_keys.append({"btn": blank, "label": "Blank", "span": span, "type": "blank"})
+# -- daemon side ------------------------------------------------------------------------
+def daemon(show, bench, debug=False):
+    # CRITICAL ORDERING: libgtk4-layer-shell must be loaded into the process before GTK
+    # opens its Wayland connection. It works by wrapping libwayland-client calls, so if GObject
+    # Introspection dlopen()s GTK first, libwayland-client is already bound, the wrapper never
+    # takes effect, and the window silently falls back to an xdg-shell toplevel that steals
+    # focus. Keep this before any `gi.repository` GTK import (board.py imports GTK).
+    import ctypes
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        print("CRITICAL: libgtk4-layer-shell.so not found in system path.", file=sys.stderr)
+        return 1
+
+    if not os.access("/dev/uinput", os.W_OK):
+        print("cokb: can't open /dev/uinput. Is the uinput module loaded and the udev rule "
+              "(99-cokb-uinput.rules) installed? A re-login applies the uaccess ACL.", file=sys.stderr)
+        return 1
+
+    import signal
+
+    # GTK 4.24 defaults to its Vulkan renderer. Every pixel here is drawn by cairo anyway,
+    # and bringing up a GPU device costs ~120 ms of start-up and ~110 MB of resident memory
+    # (the NVIDIA driver) for nothing. The cairo renderer hands KWin a wl_shm buffer instead.
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gio, GLib, Gtk
+
+    import layout
+    from board import Board
+    from config import Config
+    from injector import Injector
+    marks = {"imports": time.monotonic_ns()}
+
+    class App(Gtk.Application):
+        def __init__(self):
+            flags = Gio.ApplicationFlags.NON_UNIQUE if bench else Gio.ApplicationFlags.DEFAULT_FLAGS
+            super().__init__(application_id=SERVICE, flags=flags)
+            self.board = self.injector = None
+            self.samples = []
+            self.script_loaded = False
+            self.started = False
+
+        def do_startup(self):
+            Gtk.Application.do_startup(self)
+            marks["gtk"] = time.monotonic_ns()
+            self.hold()  # the window is hidden most of the time; don't quit when it is
+            self.injector = Injector(layout.CODES)
+            marks["uinput"] = time.monotonic_ns()
+            self.config = Config(persist=not bench)
+            self.board = Board(self, self.injector, self.config, self.on_presented)
+            marks["built"] = time.monotonic_ns()
+            if bench:
                 return
+            conn = self.get_dbus_connection()
+            node = Gio.DBusNodeInfo.new_for_xml(IFACE_XML)
+            conn.register_object(OBJECT, node.interfaces[0], self.on_method, None, None)
+            self.script_loaded = load_kwin_script(conn, self.config["shortcut"])
+            marks["kwin"] = time.monotonic_ns()
+            log_startup(marks)
 
-            btn = Gtk.Button()
-            initial_label = label
-            if len(label) == 1 and label.isalpha():
-                initial_label = label.lower()
-            btn.set_label(initial_label)
+        def do_activate(self):
+            # The first activation is our own start-up. Later ones come from a second
+            # `cokb` that lost the race for the bus name.
+            first, self.started = not self.started, True
+            if bench:
+                self.board.show_default({"bench": True})
+            elif not first or show:
+                self.summon()
 
-            if css_class:
-                btn.add_css_class(css_class)
+        def summon(self):
+            if self.script_loaded:
+                invoke_shortcut(self.get_dbus_connection())
+            else:  # not on Plasma, or KWin refused the script: no pointer position
+                self.board.show_default()
 
-            btn.set_hexpand(True)
-            btn.set_vexpand(True)
-
-            if label == "EXIT":
-                btn.connect("clicked", lambda b: sys.exit(0))
-            elif label == "Z-":
-                self.btn_resize_dn = btn
-                btn.connect("clicked", lambda b: self.change_scale(-1))
-            elif label == "Z+":
-                self.btn_resize_up = btn
-                btn.connect("clicked", lambda b: self.change_scale(1))
-            elif pos_code is not None:
-                btn.connect("clicked", lambda b, p=pos_code: self.snap_to_corner(window, p))
-            else:
-                btn.connect("clicked", lambda b, k=keycode: self.on_key_clicked(b, k))
-
-            grid.attach(btn, col, row, span, 1)
-            self.all_keys.append({"btn": btn, "label": label, "span": span, "type": type_})
-
-        # Grip bar for drag-to-reposition
-        grip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        grip.set_size_request(-1, 10)
-        grip.add_css_class("grip-bar")
-        drag_gesture = Gtk.GestureDrag.new()
-        drag_gesture.connect("drag-begin", self.on_drag_begin)
-        drag_gesture.connect("drag-update", self.on_drag_update)
-        grip.add_controller(drag_gesture)
-        main_vbox.append(grip)
-
-        # Main content: single hbox with main_grid + edit_grid
-        content_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
-
-        # Main grid: function row (row 0) + keyboard rows (rows 1-5)
-        main_grid = Gtk.Grid()
-        self.all_grids.append(main_grid)
-
-        col = 0
-        for label, keycode, span, css_class in self.MAIN_TOP:
-            attach_btn(main_grid, col, 0, span, label, keycode, css_class)
-            col += span
-
-        for r_idx, row in enumerate(self.MAIN_BOT):
-            col = 0
-            for label, keycode, span, css_class in row:
-                attach_btn(main_grid, col, r_idx + 1, span, label, keycode, css_class)
-                col += span
-
-        content_hbox.append(main_grid)
-
-        # Edit grid: snap buttons (nested sub-grid in row 0) + nav rows (rows 1-5)
-        edit_grid = Gtk.Grid()
-        self.all_grids.append(edit_grid)
-
-        snap_grid = Gtk.Grid()
-        self.all_grids.append(snap_grid)
-        for label, pos_code, c, r, span, css_class in self.EDIT_TOP:
-            attach_btn(snap_grid, c, r, span, label, None, css_class, "half", pos_code)
-        edit_grid.attach(snap_grid, 0, 0, 12, 1)
-
-        for r_idx, row in enumerate(self.EDIT_BOT):
-            col = 0
-            for label, keycode, span, css_class in row:
-                attach_btn(edit_grid, col, r_idx + 1, span, label, keycode, css_class)
-                col += span
-
-        content_hbox.append(edit_grid)
-        main_vbox.append(content_hbox)
-
-        self.change_scale(0)
-
-        window.set_child(main_vbox)
-        window.connect("map", lambda w: GLib.idle_add(self._initial_position, w))
-        window.present()
-
-    def change_scale(self, direction):
-        target = self.scale_level + direction
-        if target > 3 or target < 1:
-            return
-
-        self.scale_level = target
-
-        if hasattr(self, "btn_resize_up"):
-            self.btn_resize_up.set_sensitive(self.scale_level < 3)
-            self.btn_resize_dn.set_sensitive(self.scale_level > 1)
-
-        factor = {3: 1.0, 2: 0.66, 1: 0.33}[self.scale_level]
-        U = int(48 * factor)
-        gap = int(4 * factor)
-        if gap < 2: gap = 2
-
-        C = (U - 3.0 * gap) / 4.0
-
-        for grid in self.all_grids:
-            grid.set_column_spacing(gap)
-            grid.set_row_spacing(gap)
-
-        self.main_vbox.remove_css_class("scale-1")
-        self.main_vbox.remove_css_class("scale-2")
-        self.main_vbox.remove_css_class("scale-3")
-        self.main_vbox.add_css_class(f"scale-{self.scale_level}")
-
-        for data in self.all_keys:
-            btn = data["btn"]
-            span = data["span"]
-            type_ = data["type"]
-
-            width = int(round(span * C + (span - 1) * gap))
-
-            if type_ == "half":
-                height = int(round(U / 2.0 - gap / 2.0))
-            else:
-                height = U
-
-            btn.set_size_request(width, height)
-
-        window = self.main_vbox.get_root()
-        if window:
-            window.set_default_size(-1, -1)
-            window.get_child().queue_resize()
-
-    def update_key_labels(self):
-        shift_active = uinput.KEY_LEFTSHIFT in self.locked_modifiers or uinput.KEY_RIGHTSHIFT in self.locked_modifiers
-
-        for data in self.all_keys:
-            btn = data["btn"]
-            base_label = data["label"]
-
-            if base_label == "Blank":
-                continue
-
-            if len(base_label) == 1 and base_label.isalpha():
-                upper = shift_active ^ self.caps_locked
-                btn.set_label(base_label.upper() if upper else base_label.lower())
-            else:
-                if shift_active and base_label in self.SHIFT_MAP:
-                    btn.set_label(self.SHIFT_MAP[base_label])
+        def on_method(self, conn, sender, path, iface, method, params, invocation):
+            recv_wall, recv_mono = time.time() * 1000, GLib.get_monotonic_time()
+            if method == "Trigger":
+                d = json.loads(params.unpack()[0])
+                if self.board.visible:
+                    self.board.hide()
                 else:
-                    if base_label in self.SHIFT_MAP:
-                        btn.set_label(base_label)
+                    timing = {"recv_us": recv_mono}
+                    if "t" in d:
+                        timing["kwin_to_dbus"] = recv_wall - d["t"]
+                    self.board.show_at(d["x"], d["y"], d.get("screen", ""), timing)
+            elif method == "FocusChanged":
+                if os.environ.get("COKB_TRACE"):
+                    print(f"focus -> {params.unpack()[0]}", file=sys.stderr)
+                # Auto-hide when you move to another window, unless pinned. A focus change
+                # within a second of a key we sent was probably caused by it (Alt+Tab, Super,
+                # Ctrl+W, KRunner), and that's exactly when you want to keep typing.
+                if (self.board.visible and not self.config["pinned"]
+                        and time.monotonic() - self.injector.last_emit > 1.0):
+                    self.board.hide()
+            elif method == "Hide":
+                self.board.hide()
+            elif method == "SimulateTap" and debug:
+                self.board.simulate_tap(params.unpack()[0])
+            elif method == "Quit":
+                self.quit()
+            elif method == "Stats":
+                out, self.samples = self.samples, []
+                invocation.return_value(GLib.Variant("(s)", (json.dumps(out),)))
+                return
+            invocation.return_value(None)
 
-    def _initial_position(self, window):
-        if window.get_width() > 1:
-            self.snap_to_corner(window, "br")
-            return GLib.SOURCE_REMOVE
-        return GLib.SOURCE_CONTINUE
+        def on_presented(self, p):
+            s = {}
+            if "kwin_to_dbus" in p:
+                s["kwin_to_dbus"] = p["kwin_to_dbus"]
+            if "recv_us" in p:
+                s["dbus_to_paint"] = (p["t_paint"] - p["recv_us"]) / 1000
+                if "t_presented" in p:
+                    s["dbus_to_presented"] = (p["t_presented"] - p["recv_us"]) / 1000
+                s["total"] = s.get("kwin_to_dbus", 0) + s.get("dbus_to_presented", s["dbus_to_paint"])
+                self.samples = (self.samples + [s])[-200:]
+                if os.environ.get("COKB_TRACE"):
+                    print("summon " + "  ".join(f"{k} {v:.1f}ms" for k, v in s.items()), file=sys.stderr)
+            if p.get("bench"):
+                report_cold(marks, p)
+                self.quit()
 
-    def get_monitor_geometry(self):
-        display = Gdk.Display.get_default()
-        monitors = display.get_monitors()
-        return monitors.get_item(0).get_geometry()
+    app = App()
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except (ImportError, ValueError):
+        signal_add = GLib.unix_signal_add
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        # Through the main loop, so the KWin script is unloaded and no key is left held.
+        signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (app.quit(), GLib.SOURCE_REMOVE)[1])
+    try:
+        app.run(None)
+    finally:
+        if app.script_loaded:
+            unload_kwin_script(app.get_dbus_connection())
+        if app.injector:
+            app.injector.close()  # releases anything held, then destroys the device
+    return 0
 
-    def snap_to_corner(self, window, corner):
-        geo = self.get_monitor_geometry()
-        kb_w = window.get_width()
-        kb_h = window.get_height()
 
-        left_positions = {"tl": 0, "bl": 0, "tc": (geo.width - kb_w) // 2, "bc": (geo.width - kb_w) // 2, "tr": geo.width - kb_w, "br": geo.width - kb_w}
-        bottom_positions = {"bl": 0, "bc": 0, "br": 0, "tl": geo.height - kb_h, "tc": geo.height - kb_h, "tr": geo.height - kb_h}
+def _kwin(conn, path, iface, method, args=None, reply=None):
+    from gi.repository import Gio, GLib
+    return conn.call_sync("org.kde.KWin", path, iface, method, args,
+                          GLib.VariantType(reply) if reply else None,
+                          Gio.DBusCallFlags.NONE, 2000, None)
 
-        Gtk4LayerShell.set_margin(window, Gtk4LayerShell.Edge.LEFT, max(0, left_positions[corner]))
-        Gtk4LayerShell.set_margin(window, Gtk4LayerShell.Edge.BOTTOM, max(0, bottom_positions[corner]))
 
-    def on_drag_begin(self, gesture, start_x, start_y):
+def load_kwin_script(conn, keys):
+    from gi.repository import GLib
+    with open(os.path.join(HERE, "kwin", "trigger.js")) as f:
+        js = f.read().replace("@ACTION@", ACTION).replace("@KEYS@", keys).replace("@SERVICE@", SERVICE)
+    # KWin's loadScript() takes a path. Stage it in the per-user runtime dir (tmpfs, 0700)
+    # rather than world-readable /tmp.
+    d = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "cokb")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    path = os.path.join(d, "trigger.js")
+    with open(path, "w") as f:
+        f.write(js)
+    try:
+        s = "org.kde.kwin.Scripting"
+        if _kwin(conn, "/Scripting", s, "isScriptLoaded", GLib.Variant("(s)", ("cokb",)), "(b)").unpack()[0]:
+            # A previous cokb that crashed leaves its script loaded; replace it.
+            _kwin(conn, "/Scripting", s, "unloadScript", GLib.Variant("(s)", ("cokb",)), "(b)")
+        sid = _kwin(conn, "/Scripting", s, "loadScript", GLib.Variant("(ss)", (path, "cokb")), "(i)").unpack()[0]
+        if sid < 0:
+            print("cokb: KWin refused the trigger script", file=sys.stderr)
+            return False
+        _kwin(conn, f"/Scripting/Script{sid}", "org.kde.kwin.Script", "run")
+        return True
+    except GLib.Error as ex:
+        print(f"cokb: no KWin scripting ({ex.message}); hotkey unavailable", file=sys.stderr)
+        return False
+
+
+def unload_kwin_script(conn):
+    from gi.repository import GLib
+    try:
+        _kwin(conn, "/Scripting", "org.kde.kwin.Scripting", "unloadScript", GLib.Variant("(s)", ("cokb",)), "(b)")
+    except GLib.Error:
         pass
 
-    def on_drag_update(self, gesture, offset_x, offset_y):
-        window = self.main_vbox.get_root()
-        geo = self.get_monitor_geometry()
-        kb_w = window.get_width()
-        kb_h = window.get_height()
 
-        current_left = Gtk4LayerShell.get_margin(window, Gtk4LayerShell.Edge.LEFT)
-        current_bottom = Gtk4LayerShell.get_margin(window, Gtk4LayerShell.Edge.BOTTOM)
+def _process_start_ns():
+    """Process start as CLOCK_MONOTONIC ns, from COKB_T0_NS if a wrapper set it, else /proc.
 
-        new_left = current_left + int(offset_x)
-        new_bottom = current_bottom - int(offset_y)
+    /proc/self/stat's starttime is in clock ticks (10 ms resolution) on the boot-time clock,
+    which matches CLOCK_MONOTONIC unless the machine has been suspended since boot. Hence the
+    preference for a wrapper-supplied stamp.
+    """
+    if os.environ.get("COKB_T0_NS"):
+        return int(os.environ["COKB_T0_NS"]), "wrapper"
+    with open("/proc/self/stat") as f:
+        start_ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.monotonic_ns()
+    return start_ticks * 10**9 // os.sysconf("SC_CLK_TCK") - boot_ns, "/proc (±10 ms)"
 
-        new_left = max(0, min(new_left, geo.width - kb_w))
-        new_bottom = max(0, min(new_bottom, geo.height - kb_h))
 
-        Gtk4LayerShell.set_margin(window, Gtk4LayerShell.Edge.LEFT, new_left)
-        Gtk4LayerShell.set_margin(window, Gtk4LayerShell.Edge.BOTTOM, new_bottom)
+def log_startup(marks):
+    t0, _ = _process_start_ns()
+    print("cokb: ready in " + "  ".join(
+        f"{k} {(v - t0) / 1e6:.0f}ms" for k, v in marks.items()) +
+        " (since exec)", file=sys.stderr)
 
-    def on_key_clicked(self, button, key_code):
-        if key_code in self.MODIFIER_KEYS:
-            if key_code in self.locked_modifiers:
-                button.remove_css_class("modifier-locked")
-                del self.locked_modifiers[key_code]
-            else:
-                button.add_css_class("modifier-locked")
-                self.locked_modifiers[key_code] = button
-            self.update_key_labels()
-        else:
-            if key_code == uinput.KEY_CAPSLOCK:
-                self.caps_locked = not self.caps_locked
-                if self.caps_locked:
-                    button.add_css_class("modifier-locked")
-                else:
-                    button.remove_css_class("modifier-locked")
-                self.device.emit_click(key_code)
-                self.update_key_labels()
-                return
 
-            if self.locked_modifiers:
-                for mod_key in self.locked_modifiers:
-                    self.device.emit(mod_key, 1, syn=False)
-                self.device.emit(key_code, 1, syn=True)
-                self.device.emit(key_code, 0, syn=False)
-                for mod_key in self.locked_modifiers:
-                    self.device.emit(mod_key, 0, syn=False)
-                self.device.syn()
-                for mod_button in self.locked_modifiers.values():
-                    mod_button.remove_css_class("modifier-locked")
-                self.locked_modifiers.clear()
-            else:
-                self.device.emit_click(key_code)
+def report_cold(marks, p):
+    t0, src = _process_start_ns()
+    rows = [("interpreter start-up", T_MAIN), ("imports (gi, GTK)", marks["imports"]),
+            ("GTK init (Wayland connect)", marks["gtk"]), ("uinput device", marks["uinput"]), ("board built + realized", marks["built"]),
+            ("first frame painted", p["t_paint"] * 1000)]
+    if "t_presented" in p:
+        rows.append(("first frame on screen", p["t_presented"] * 1000))
+    print(f"cold start, ms since exec (t0 from {src}):")
+    prev = t0
+    for name, t in rows:
+        print(f"  {name:26} {(t - t0) / 1e6:7.1f}   (+{(t - prev) / 1e6:.1f})")
+        prev = t
 
-            self.update_key_labels()
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else None
+    if cmd == "--daemon":
+        return daemon(show="--show" in args, bench=False, debug="--debug" in args)
+    if cmd == "--bench-cold":
+        return daemon(show=True, bench=True)
+    if cmd in (None, "--toggle", "--hide", "--quit", "--bench-warm"):
+        return client(cmd, args[1:])
+    print(__doc__.strip())
+    return 0 if cmd in ("-h", "--help") else 2
+
 
 if __name__ == "__main__":
-    app = WaylandOSK()
-    app.run(None)
+    sys.exit(main())
