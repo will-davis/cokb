@@ -4,65 +4,71 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-CoKB (CachyOS On-Screen Keyboard) — a Wayland-native on-screen keyboard that injects keystrokes via the Linux kernel's `/dev/uinput` interface instead of the display server, bypassing Wayland's input isolation. Uses GTK4 Layer Shell to render as a non-focusable overlay so the target application retains keyboard focus.
+CoKB (CachyOS On-Screen Keyboard), 2.x: a **pop-up** on-screen keyboard for KDE Plasma 6 on
+Wayland. A resident daemon keeps a hidden `wlr-layer-shell` surface ready. A KWin script
+owns the global shortcut (default Meta+K) and sends the pointer position over D-Bus, and
+the keyboard maps under the pointer. Keys are injected through `/dev/uinput`, below the
+display server. The surface never takes keyboard focus, so the target app keeps it. The
+README carries the full rationale, the rejected alternatives and the latency measurements.
 
 ## Running
 
 ```fish
-uv run main.py
+uv run main.py --daemon          # dev daemon; Meta+K toggles
+uv run main.py --quit
+COKB_TRACE=1 uv run main.py --daemon   # per-summon latency + focus events on stderr
+uv run main.py --bench-cold      # no daemon may be running
+uv run main.py --bench-warm 20   # daemon must be running
 ```
 
-The venv uses `--system-site-packages` to inherit host GObject Introspection typelibs (PyGObject, GTK4 bindings) while keeping PyPI packages isolated.
+The venv **must** be built on the system interpreter so `--system-site-packages` sees
+pacman's `python-gobject`/`python-cairo`: `uv venv --python /usr/bin/python3 --system-site-packages`.
+No PyPI dependencies.
 
-Requires a Wayland session (KDE Plasma / Sway). Will not work under X11 or headless.
+Packaging: `makepkg -f` → `cokb-<ver>-1-any.pkg.tar.zst`. Local sources must sit next to
+the PKGBUILD (makepkg can't take `dir/file`), which is why the repo is flat.
 
-## Building the Arch Package
+## Critical Constraints
 
-```fish
-makepkg -f
-```
+- **Layer-shell preload order.** `ctypes.CDLL("libgtk4-layer-shell.so", RTLD_GLOBAL)` must
+  run before GTK is imported (it wraps libwayland-client). It lives at the top of
+  `daemon()` in `main.py`; `board.py` imports GTK, so it is imported only after the preload.
+  The client path (`--toggle/--hide/--quit`) imports only Gio and must never load GTK. When
+  it has to start the daemon, it `exec`s a fresh process so the preload still comes first.
+- **Keyboard mode NONE + OVERLAY layer + exclusive zone −1** (`board.py`). Changing the
+  keyboard mode brings back the focus-stealing loop 1.x was built to avoid.
+- **Never leave a key held.** `Injector.reset()` runs on hide and in `do_shutdown`. Locked
+  modifiers are physically down on the device.
+- **Clean-up belongs in `do_shutdown`**, not after `app.run()`: by then GApplication has
+  dropped its bus connection and the KWin script can't be unloaded.
+- `GSK_RENDERER=cairo` is set by default (cuts ~120 ms start-up and ~110 MB RSS versus
+  Vulkan). Everything is drawn with cairo anyway.
 
-Produces a `.pkg.tar.zst` installable via `pacman -U`. The PKGBUILD installs the script to `/usr/bin/cokb`, a udev rule for uinput access, a modules-load.d config, and a .desktop entry.
+## Architecture
 
-## System Requirements for /dev/uinput Access
+| File | Role |
+|---|---|
+| `main.py` | argv dispatch; client calls over D-Bus; `App(Gtk.Application)` daemon; D-Bus object `/Cokb` (Trigger, FocusChanged, Hide, Quit, Stats, State, SimulateTap with `--debug`); KWin script load/unload; benches |
+| `layout.py` | `ROWS`: the ANSI TKL as pure data in U (1U = key pitch). `PLACED`, `WIDTH`, `HEIGHT`, `CODES`, `half()`. No GTK/evdev imports, so other frontends can reuse it |
+| `injector.py` | uinput device via raw ioctls (key codes parsed from `/usr/include/linux/input-event-codes.h`); modifier state machine off → LATCHED (deferred) → LOCKED (held) → off; `read_leds()` for the Caps Lock state KWin writes back |
+| `board.py` | `Board`: layer-shell window + one `Gtk.DrawingArea`; `key_at()` hit-test over rects derived from layout; `GestureDrag` for keys and the grip; placement under the pointer; zoom steps `UNITS`; frame-timing instrumentation |
+| `config.py` | `~/.config/cokb/config.json` (shortcut, placement, unit, pinned) |
+| `kwin-trigger.js` | KWin script template: `registerShortcut` → `Trigger` JSON with cursor pos; `windowActivated` → `FocusChanged` |
 
-The udev rule (`99-cokb-uinput.rules`) grants seat-based `uaccess` to `/dev/uinput`. The `uinput` kernel module must be loaded (`uinput-cokb.conf` handles this at boot). A reboot may be required after first install.
+**Changing the layout:** edit `ROWS` in `layout.py`. Rows must sum to 15U in the main
+cluster. Action keys use `action=` ("hide", "pin", "zoom-", "zoom+") and no keycode. Any
+`KEY_*` name from the kernel header works.
 
-## Critical Initialization Constraint
-
-**Do not reorder the startup sequence in `main.py`.** The `ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)` call MUST execute before any `gi` imports. Without this, GObject Introspection's `dlopen` initializes `libwayland-client` first, locks the Wayland registry, and the app silently falls back to an `xdg-shell` window (stealing focus, defeating the entire purpose).
-
-## Architecture (single-file: main.py)
-
-`WaylandOSK` is a `Gtk.Application` subclass. Everything lives in one file.
-
-**Layout definition:** Four class-level tuple arrays define the keyboard layout using a fractional grid system based on mechanical keycap units (1U = 4 grid columns). Each tuple is `(label, uinput_keycode, column_span, css_class)`:
-- `MAIN_TOP` — function row (Esc, F1–F12, EXIT)
-- `MAIN_BOT` — 5 rows: number row through spacebar row (standard ANSI TKL proportions)
-- `EDIT_TOP` — 6 half-height corner-snap buttons (directional GUI controls)
-- `EDIT_BOT` — nav cluster (Ins/Home/PgUp, arrows, volume, zoom)
-
-To change the layout, modify these tuples. The GTK4 grid rebuilds proportionally from the column spans — no pixel coordinates to maintain.
-
-**Grid structure:** `MAIN_TOP` and `MAIN_BOT` share a single `Gtk.Grid` (function row as row 0, keyboard rows as rows 1–5) so that columns align vertically. The edit cluster uses a separate grid with a nested sub-grid for the half-height snap buttons in row 0.
-
-**Key injection:** `uinput.Device` is created at init with all keycodes from the layout tuples. Regular keys use `emit_click()` (press + release). Modifier keys (Shift, Ctrl, Alt, Super) use deferred emission — clicking a modifier only toggles UI state. When the next regular key is clicked, the full modifier+key sequence is emitted atomically using `syn=False` to batch events into minimal SYN_REPORT frames. Caps Lock XORs with Shift for correct case behavior.
-
-**Scaling:** Three zoom levels (33%, 66%, 100%) controlled by Z-/Z+ buttons. `change_scale()` recalculates all button dimensions from a base unit `U = 48 * factor` and updates grid spacing. CSS classes `.scale-1/2/3` adjust font sizes. Starts at scale level 2 (66%).
-
-**Positioning:** The window is permanently anchored to BOTTOM + LEFT. Position is controlled via `Gtk4LayerShell.set_margin()` on the LEFT and BOTTOM edges. A drag grip bar at the top of the keyboard enables smooth drag-to-reposition. The 6 `EDIT_TOP` snap buttons provide quick presets (corners + edge centers) by setting margin values.
-
-**Styling:** Inline CSS in `do_activate()`. Key visual classes: `mod` (gray modifiers), `ctrl` (blue utility keys), `ctrl-half` (half-height controls), `exit` (red), `modifier-locked` (active modifier highlight).
-
-## Dependencies
-
-System packages (Arch): `python`, `python-gobject`, `gtk4`, `gtk4-layer-shell`, `python-uinput`
+**Testing without touching the user's focus:** run `--daemon --debug` and call
+`SimulateTap(<KEY_NAME or action>)` over D-Bus. It goes through the real `key_at` →
+`_on_begin/_on_end` → injector path. Point it only at a window you launched and confirmed
+active, and restore Caps Lock afterwards (`Injector.read_leds()` shows the true state).
 
 ## Project Files
 
-- `PKGBUILD` / `cokb.install` — Arch packaging
-- `99-cokb-uinput.rules` — udev rule for uinput seat access
-- `uinput-cokb.conf` — modules-load.d config to load uinput at boot
-- `cokb.desktop` — XDG desktop entry
-- `.instructions/` — design docs and prior task context (not shipped)
-- `releases/` — archived release snapshots with built packages (gitignored)
+- `PKGBUILD` / `cokb.install`: Arch packaging (modules → `/usr/lib/cokb`, symlink `/usr/bin/cokb`)
+- `99-cokb-uinput.rules`: udev `uaccess` for `/dev/uinput`; `uinput-cokb.conf`: modules-load.d
+- `cokb.desktop` (menu, toggles); `cokb-autostart.desktop` (→ `/etc/xdg/autostart`, runs `--daemon`)
+- `docs/design-history/`: superseded docs (1.x README); `docs/board.png` is rendered by `board.py`
+- `.instructions/`: 1.x design notes and task context (not shipped)
+- `releases/`: archived release snapshots (gitignored)
