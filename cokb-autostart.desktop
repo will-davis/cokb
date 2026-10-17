@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CoKB keyboard daemon
+Comment=Keeps the pop-up on-screen keyboard ready behind its hotkey (default Meta+K)
+Exec=cokb --daemon
+Icon=input-keyboard
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

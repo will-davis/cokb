@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=CoKB-Keyboard
-Comment=On Screen Keyboard for Wayland
+Name=CoKB Keyboard
+Comment=Pop-up on-screen keyboard (toggle; starts the daemon if needed)
 Exec=cokb
 Icon=input-keyboard
 Terminal=false

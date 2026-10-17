@@ -4,9 +4,13 @@ post_install() {
 
     echo ":: Reloading udev rules..."
     udevadm control --reload-rules
-    echo ":: NOTE: A system reboot may be required to grant the onscreen keyboard permissions."
+    udevadm trigger --name-match=uinput || true
+    echo ":: cokb starts at login (/etc/xdg/autostart). To start it now, run: cokb --daemon &"
+    echo ":: Toggle it with Meta+K (rebind under System Settings > Shortcuts > KWin > CoKB)."
+    echo ":: If /dev/uinput access is denied, log out and back in so the uaccess ACL applies."
 }
 
 post_upgrade() {
     post_install
+    echo ":: Upgrading from 1.x: quit any running 1.x window (EXIT key) before starting the daemon."
 }

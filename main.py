@@ -34,6 +34,7 @@ IFACE_XML = f"""
     <method name="SimulateTap"><arg type="s" name="key" direction="in"/></method>
     <method name="Quit"/>
     <method name="Stats"><arg type="s" name="json" direction="out"/></method>
+    <method name="State"><arg type="s" name="json" direction="out"/></method>
   </interface>
 </node>
 """
@@ -172,6 +173,17 @@ def daemon(show, bench, debug=False):
             marks["kwin"] = time.monotonic_ns()
             log_startup(marks)
 
+        def do_shutdown(self):
+            # Clean up here rather than after run() returns: by then GApplication has dropped
+            # its bus registration, and the KWin script can no longer be unloaded.
+            if self.script_loaded:
+                unload_kwin_script(self.get_dbus_connection())
+                self.script_loaded = False
+            if self.injector:
+                self.injector.close()  # releases anything held, then destroys the device
+                self.injector = None
+            Gtk.Application.do_shutdown(self)
+
         def do_activate(self):
             # The first activation is our own start-up. Later ones come from a second
             # `cokb` that lost the race for the bus name.
@@ -213,6 +225,13 @@ def daemon(show, bench, debug=False):
                 self.board.simulate_tap(params.unpack()[0])
             elif method == "Quit":
                 self.quit()
+            elif method == "State":
+                b = self.board
+                state = {"visible": b.visible, "pinned": self.config["pinned"], "unit": b.unit,
+                         "caps": self.injector.caps, "margins": b._margins(),
+                         "monitor": b.monitor.get_connector() if b.monitor else None}
+                invocation.return_value(GLib.Variant("(s)", (json.dumps(state),)))
+                return
             elif method == "Stats":
                 out, self.samples = self.samples, []
                 invocation.return_value(GLib.Variant("(s)", (json.dumps(out),)))
@@ -248,10 +267,8 @@ def daemon(show, bench, debug=False):
     try:
         app.run(None)
     finally:
-        if app.script_loaded:
-            unload_kwin_script(app.get_dbus_connection())
-        if app.injector:
-            app.injector.close()  # releases anything held, then destroys the device
+        if app.injector:  # normally closed in do_shutdown; this covers an exception in run()
+            app.injector.close()
     return 0
 
 
@@ -264,7 +281,7 @@ def _kwin(conn, path, iface, method, args=None, reply=None):
 
 def load_kwin_script(conn, keys):
     from gi.repository import GLib
-    with open(os.path.join(HERE, "kwin", "trigger.js")) as f:
+    with open(os.path.join(HERE, "kwin-trigger.js")) as f:
         js = f.read().replace("@ACTION@", ACTION).replace("@KEYS@", keys).replace("@SERVICE@", SERVICE)
     # KWin's loadScript() takes a path. Stage it in the per-user runtime dir (tmpfs, 0700)
     # rather than world-readable /tmp.
