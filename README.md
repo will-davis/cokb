@@ -41,7 +41,12 @@ is published to the AUR. Add this to `~/.config/paru/paru.conf` (or `/etc/paru.c
 ```ini
 [cokb]
 Url = https://github.com/will-davis/cokb
+GenerateSrcinfo
 ```
+`GenerateSrcinfo` is required. paru reads versions from `.SRCINFO`, not the PKGBUILD, and
+this repo doesn't commit one. paru writes its own on the first sync, and without the flag
+it keeps that file forever: it pulls later commits but never sees a version bump (tested).
+
 Then, once:
 ```fish
 paru -Sy --pkgbuilds   # first download of the repo (a plain `paru` run also does this)
