@@ -69,6 +69,6 @@ active, and restore Caps Lock afterwards (`Injector.read_leds()` shows the true 
 - `PKGBUILD` / `cokb.install`: Arch packaging (modules → `/usr/lib/cokb`, symlink `/usr/bin/cokb`)
 - `99-cokb-uinput.rules`: udev `uaccess` for `/dev/uinput`; `uinput-cokb.conf`: modules-load.d
 - `cokb.desktop` (menu, toggles); `cokb-autostart.desktop` (→ `/etc/xdg/autostart`, runs `--daemon`)
-- `docs/design-history/`: superseded docs (1.x README); `docs/board.png` is rendered by `board.py`
-- `.instructions/`: 1.x design notes and task context (not shipped)
+- `docs/design-history/`: superseded docs: 1.x README, the 1.x agent briefs (`2026-03-instructions/`)
+  and the unused 1.x SVG assets (`2026-03-old-assets/`); `docs/board.png` is rendered by `board.py`
 - `releases/`: archived release snapshots (gitignored)
