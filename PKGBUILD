@@ -2,6 +2,7 @@ pkgname=cokb
 pkgver=2.0.0
 pkgrel=1
 pkgdesc="Pop-up on-screen keyboard for KDE Plasma (Wayland): KWin hotkey, layer-shell overlay, uinput injection"
+url="https://github.com/will-davis/cokb"
 arch=('any')
 # linux-api-headers: injector.py reads key codes from <linux/input-event-codes.h>.
 # kwin: the hotkey and pointer position come from a KWin script.

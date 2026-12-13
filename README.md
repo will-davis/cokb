@@ -34,6 +34,27 @@ uv venv --python /usr/bin/python3 --system-site-packages   # once; see "Dev venv
 uv run main.py --daemon
 ```
 
+### On another machine: install and update through paru
+This repo doubles as a paru **PKGBUILD repository**: paru clones it, finds the PKGBUILD at
+the root with its sources beside it, and builds it the way it builds AUR packages. Nothing
+is published to the AUR. Add this to `~/.config/paru/paru.conf` (or `/etc/paru.conf`):
+```ini
+[cokb]
+Url = https://github.com/will-davis/cokb
+```
+Then, once:
+```fish
+paru -Sy --pkgbuilds   # first download of the repo (a plain `paru` run also does this)
+paru -S cokb           # review the PKGBUILD, build, install
+```
+After that, every normal `paru` run pulls the repo and upgrades cokb when its version is
+newer (`paru -Qu` lists it). Plain `pacman -Syu` never sees it: pacman knows only binary
+repos, and paru is what reads PKGBUILD repos. See `man paru.conf`, *PKGBUILD REPOSITORY SECTION*.
+
+**Shipping an update:** bump `pkgver` (new release) or `pkgrel` (packaging-only change)
+in `PKGBUILD`, commit, push. paru compares versions, not commits, so pushes without a
+bump don't reach anyone.
+
 **Requirements:** KDE Plasma 6 on Wayland; `python-gobject`, `python-cairo`, `gtk4`,
 `gtk4-layer-shell`, `linux-api-headers`. The package ships the udev rule and
 `modules-load.d` entry that give your seat `/dev/uinput`. If cokb 1.x was already
